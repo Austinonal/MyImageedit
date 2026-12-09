@@ -1,0 +1,13 @@
+git+https://github.com/huggingface/diffusers.git
+
+transformers
+accelerate
+safetensors
+sentencepiece
+torchvision
+peft
+torchao>=0.8.0
+huggingface_hub
+kernels
+requests
+spaces
