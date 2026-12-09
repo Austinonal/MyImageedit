@@ -1,69 +1,49 @@
 import os
 import re
-import sys
 import runpy
-import shutil
 import subprocess
+import sys
 import tempfile
+from pathlib import Path
 
 
-def _require_env(name):
-    value = (os.environ.get(name) or "").strip()
-    if not value:
-        raise RuntimeError(f"Missing required Space secret: {name}")
-    return value
+def main():
+    if os.environ.get('HF_GITHUB_LOADER_ACTIVE') == '1':
+        raise RuntimeError('Recursive loader: replace GitHub app.py with the actual application, not this loader.')
+    repo = os.environ.get('CODE_REPO', 'Austinonal/MyImageedit').strip().rstrip('/')
+    repo = re.sub(r'^(https?://)?(www\.)?github\.com/', '', repo)
+    repo = re.sub(r'^git@github\.com:', '', repo)
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+        raise ValueError('CODE_REPO must be a GitHub owner/repository.')
+    url = 'https://github.com/' + repo.removesuffix('.git') + '.git'
+    branch = os.environ.get('CODE_BRANCH', 'main').strip() or 'main'
+    token = os.environ.get('GH_TOKEN', '').strip()
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    if token:
+        import base64
+        auth = base64.b64encode(('x-access-token:' + token).encode()).decode()
+        env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0='Authorization: Basic ' + auth)
+    base = Path(tempfile.mkdtemp(prefix='hf_app_'))
+    target = base / 'repo'
+    print(f'Cloning {url} (branch {branch}) ...', flush=True)
+    result = subprocess.run(['git', 'clone', '--depth', '1', '--branch', branch, url, str(target)], cwd=base, env=env, capture_output=True, text=True)
+    if result.returncode:
+        err = result.stderr or result.stdout or ''
+        if token:
+            err = err.replace(token, '***').replace(auth, '***')
+        raise RuntimeError(f'Git clone failed ({result.returncode}): {err.strip()}')
+    code = (target / os.environ.get('CODE_DIR', '.')).resolve()
+    if not code.is_relative_to(target.resolve()):
+        raise ValueError('CODE_DIR must be inside the cloned repository.')
+    entry = code / 'app.py'
+    if not entry.is_file():
+        raise FileNotFoundError(f'No app.py in {code}')
+    os.environ['HF_GITHUB_LOADER_ACTIVE'] = '1'
+    sys.path.insert(0, str(code))
+    os.chdir(code)
+    runpy.run_path(str(entry), run_name='__main__')
 
 
-def _normalize_repo_url(repo):
-    """Accept 'owner/repo', 'github.com/owner/repo', SSH or HTTPS forms."""
-    repo = repo.strip().rstrip("/")
-    m = re.fullmatch(r"git@github\.com:(.+)", repo)
-    if m:
-        repo = m.group(1)
-    repo = re.sub(r"^(https?://)?(www\.)?github\.com/", "", repo)
-    if re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-        if not repo.endswith(".git"):
-            repo += ".git"
-        return f"https://github.com/{repo}"
-    return repo  # some other host / full URL: use as given
+if __name__ == '__main__':
+    main()
 
-
-repo_url = _normalize_repo_url(_require_env("CODE_REPO"))
-branch = _require_env("CODE_BRANCH")
-token = _require_env("GH_TOKEN")
-
-public_url = repo_url
-if repo_url.startswith("https://github.com/") and token:
-    repo_url = repo_url.replace("https://", f"https://x-access-token:{token}@", 1)
-
-clone_dir = os.path.join(tempfile.gettempdir(), "app_code")
-shutil.rmtree(clone_dir, ignore_errors=True)
-
-print(f"Cloning {public_url} (branch {branch}) ...", flush=True)
-result = subprocess.run(
-    ["git", "clone", "--depth", "1", "--branch", branch, repo_url, clone_dir],
-    capture_output=True,
-    text=True,
-    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-)
-if result.returncode != 0:
-    # Never let the token reach the Space logs.
-    err = (result.stderr or result.stdout or "").replace(token, "***")
-    sys.exit(
-        f"git clone failed (exit {result.returncode}) for {public_url} "
-        f"branch {branch!r}:\n{err.strip()}"
-    )
-
-code_dir = os.environ.get("CODE_DIR", "").strip()
-if code_dir and code_dir != ".":
-    code_dir = os.path.join(clone_dir, code_dir)
-else:
-    code_dir = clone_dir
-
-entry = os.path.join(code_dir, "app.py")
-if not os.path.isfile(entry):
-    sys.exit(f"No app.py found at {entry!r}; check the CODE_DIR secret.")
-
-sys.path.insert(0, code_dir)
-os.chdir(code_dir)
-runpy.run_path(entry, run_name="__main__")
